@@ -1,429 +1,739 @@
-import { useEffect, useMemo, useState } from "react";
-import confetti from "canvas-confetti";
-import { AnimatePresence, motion } from "framer-motion";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown,
-  ArrowRightLeft,
-  Check,
-  ChevronDown,
-  Copy,
-  Github,
-  MessageCircle,
-  RefreshCcw,
-  Send,
-  Share2,
-  Sparkles,
-  ThumbsDown,
-  ThumbsUp,
-  Wand2,
-  Zap,
+  AlertCircle,
+  ArrowDownToLine,
+  BarChart3,
+  CheckCircle2,
+  CircleDollarSign,
+  Clock3,
+  DatabaseZap,
+  Download,
+  FileJson,
+  FileSpreadsheet,
+  Filter,
+  Loader2,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  UploadCloud,
 } from "lucide-react";
-import { getExamples, submitFeedback, translateText } from "./api.js";
-import vibeGrid from "./assets/vibe-grid.png";
+import { estimateJob, getJob, getJobStatus, uploadLogFile } from "./api.js";
 
-const MAX_CHARS = 1000;
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+const DEFAULT_COST_PER_GB = 2.76;
 
-const MODES = {
-  to_genz: {
-    label: "Gen Z",
-    eyebrow: "English -> Gen Z",
-    helper: "Polished copy becomes fluent internet-casual energy.",
-    icon: Sparkles,
-    accent: "#7C3AED",
+const CATEGORY_META = {
+  "High-Value": {
+    label: "High-Value",
+    shortLabel: "High",
+    color: "#168A4A",
+    soft: "#E8F7EE",
+    icon: ShieldAlert,
   },
-  to_genalpha: {
-    label: "Gen Alpha",
-    eyebrow: "English -> Gen Alpha",
-    helper: "Turn standard phrasing into newer, meme-native slang.",
-    icon: Zap,
-    accent: "#EC4899",
+  "Low-Value": {
+    label: "Low-Value",
+    shortLabel: "Low",
+    color: "#B7791F",
+    soft: "#FFF4D6",
+    icon: BarChart3,
   },
-  to_standard: {
-    label: "Standard English",
-    eyebrow: "Slang -> English",
-    helper: "Decode slang-heavy posts, chats, and comment threads.",
-    icon: MessageCircle,
-    accent: "#10B981",
+  Noise: {
+    label: "Noise",
+    shortLabel: "Noise",
+    color: "#C2413B",
+    soft: "#FFE8E5",
+    icon: DatabaseZap,
   },
 };
 
-const defaultInput = "I was absolutely delighted by the presentation.";
+const FILTERS = [
+  { key: "all", label: "All rows" },
+  { key: "high", label: "High-Value" },
+  { key: "low", label: "Low-Value" },
+  { key: "noise", label: "Noise" },
+];
 
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const EXPORT_FILTERS = [
+  { key: "all", label: "All rows" },
+  { key: "high", label: "High-value only" },
+  { key: "clean", label: "Noise excluded" },
+];
+
+const DEMO_LOGS = `timestamp,source,severity,event,message,status
+2026-05-05T13:01:05Z,auth-service,high,failed_login,"Failed login for admin from new ASN after 9 attempts",401
+2026-05-05T13:02:11Z,edge-firewall,critical,blocked_connection,"Firewall deny from suspicious IP targeting /wp-admin",403
+2026-05-05T13:03:00Z,kubelet,debug,health_check,"Readiness probe returned ok for payments-api",200
+2026-05-05T13:04:18Z,cloudwatch,info,metrics_scrape,"Routine metrics polling completed",200
+2026-05-05T13:05:42Z,endpoint-edr,high,process_start,"Suspicious powershell command spawned by Office document",0
+2026-05-05T13:07:22Z,backup-worker,info,backup_complete,"Nightly snapshot completed for inventory database",200
+2026-05-05T13:09:31Z,identity,warning,mfa_challenge,"MFA challenge retry for contractor account",200
+2026-05-05T13:12:57Z,api-gateway,trace,heartbeat,"Keepalive ping from internal load balancer",200`;
+
+function sleep(ms) {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-function HighlightedText({ text, glossary }) {
-  const terms = useMemo(
-    () => glossary.map((item) => item.term).filter(Boolean).sort((a, b) => b.length - a.length),
-    [glossary],
-  );
+function formatCurrency(value) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  }).format(Number.isFinite(value) ? value : 0);
+}
 
-  if (!terms.length) {
-    return text;
+function formatNumber(value) {
+  return new Intl.NumberFormat("en-US").format(value || 0);
+}
+
+function normalizeResultFilter(result, filter) {
+  if (filter === "all") return true;
+  if (filter === "high") return result.classification === "High-Value";
+  if (filter === "low") return result.classification === "Low-Value";
+  if (filter === "noise") return result.classification === "Noise";
+  if (filter === "clean") return result.classification !== "Noise";
+  return true;
+}
+
+function resultSearchText(result) {
+  return [
+    result.classification,
+    result.explanation,
+    ...(result.signals || []),
+    JSON.stringify(result.original || {}),
+  ]
+    .join(" ")
+    .toLowerCase();
+}
+
+function compactRow(row) {
+  const preferred = ["timestamp", "time", "source", "service", "severity", "level", "event", "message", "status"];
+  const entries = Object.entries(row || {});
+  const selected = preferred
+    .filter((key) => row?.[key])
+    .map((key) => [key, row[key]])
+    .concat(entries.filter(([key]) => !preferred.includes(key)).slice(0, 3));
+
+  return selected.slice(0, 6);
+}
+
+function exportRow(result) {
+  return {
+    ...(result.original || {}),
+    classification: result.classification,
+    explanation: result.explanation,
+    confidence_score: result.confidence_score,
+  };
+}
+
+function csvEscape(value) {
+  const text = String(value ?? "");
+  if (/[",\n\r]/.test(text)) {
+    return `"${text.replace(/"/g, '""')}"`;
   }
-
-  const matcher = new RegExp(`(${terms.map(escapeRegExp).join("|")})`, "gi");
-  return text.split(matcher).map((part, index) => {
-    const isTerm = terms.some((term) => term.toLowerCase() === part.toLowerCase());
-    if (!isTerm) {
-      return part;
-    }
-    return (
-      <mark key={`${part}-${index}`} className="slang-mark">
-        {part}
-      </mark>
-    );
-  });
+  return text;
 }
 
-function SkeletonOutput() {
+function toCsv(rows) {
+  const headers = [];
+  rows.forEach((row) => {
+    Object.keys(row).forEach((key) => {
+      if (!headers.includes(key)) headers.push(key);
+    });
+  });
+  const lines = [headers.map(csvEscape).join(",")];
+  rows.forEach((row) => {
+    lines.push(headers.map((key) => csvEscape(row[key])).join(","));
+  });
+  return lines.join("\n");
+}
+
+function downloadFile(filename, content, type) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  URL.revokeObjectURL(url);
+}
+
+function calculateEstimate(summary, monthlyVolumeGb, costPerGb) {
+  const reducibleRatio = Math.max(0, Math.min(1, (summary?.reducible_percentage || 0) / 100));
+  const monthlyCurrent = Math.max(0, monthlyVolumeGb || 0) * Math.max(0, costPerGb || DEFAULT_COST_PER_GB);
+  const monthlySavings = monthlyCurrent * reducibleRatio;
+  return {
+    monthly_current: monthlyCurrent,
+    monthly_savings: monthlySavings,
+    monthly_after: monthlyCurrent - monthlySavings,
+    annual_savings: monthlySavings * 12,
+  };
+}
+
+function SortButton({ active, direction, children, onClick }) {
   return (
-    <div className="skeleton-stack" aria-label="Loading translation">
-      <span />
-      <span />
-      <span />
-      <span />
+    <button className="sort-button" type="button" onClick={onClick}>
+      <span>{children}</span>
+      <span className={active ? "sort-indicator active" : "sort-indicator"}>{direction === "asc" ? "↑" : "↓"}</span>
+    </button>
+  );
+}
+
+function SummaryCard({ icon: Icon, label, value, detail, tone }) {
+  return (
+    <article className="summary-card" data-tone={tone}>
+      <div className="summary-icon" aria-hidden="true">
+        <Icon size={18} />
+      </div>
+      <div>
+        <p>{label}</p>
+        <strong>{value}</strong>
+        <span>{detail}</span>
+      </div>
+    </article>
+  );
+}
+
+function DonutChart({ summary }) {
+  const total = summary?.total_rows || 0;
+  const counts = summary?.counts || {};
+  const high = total ? (counts["High-Value"] / total) * 100 : 0;
+  const low = total ? (counts["Low-Value"] / total) * 100 : 0;
+  const noise = total ? (counts.Noise / total) * 100 : 0;
+  const background = `conic-gradient(${CATEGORY_META["High-Value"].color} 0 ${high}%, ${CATEGORY_META["Low-Value"].color} ${high}% ${
+    high + low
+  }%, ${CATEGORY_META.Noise.color} ${high + low}% ${high + low + noise}%, #E5E7EB 0)`;
+
+  return (
+    <div className="chart-wrap">
+      <div className="donut" style={{ background }} aria-label="Log classification distribution">
+        <div>
+          <strong>{summary?.reducible_percentage || 0}%</strong>
+          <span>reducible</span>
+        </div>
+      </div>
+      <div className="legend">
+        {Object.entries(CATEGORY_META).map(([category, meta]) => (
+          <div key={category}>
+            <span style={{ background: meta.color }} />
+            <p>{meta.label}</p>
+            <strong>{formatNumber(counts[category] || 0)}</strong>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
 
 export default function App() {
-  const [mode, setMode] = useState("to_genz");
-  const [input, setInput] = useState(defaultInput);
-  const [output, setOutput] = useState("");
-  const [translationId, setTranslationId] = useState("");
-  const [glossary, setGlossary] = useState([]);
-  const [examples, setExamples] = useState([defaultInput]);
-  const [exampleIndex, setExampleIndex] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const fileInputRef = useRef(null);
+  const [view, setView] = useState("upload");
+  const [job, setJob] = useState(null);
+  const [processing, setProcessing] = useState(null);
   const [error, setError] = useState("");
-  const [explainOpen, setExplainOpen] = useState(true);
-  const [feedback, setFeedback] = useState("");
-  const [copyState, setCopyState] = useState("");
-  const [sharedState, setSharedState] = useState("");
-  const [hasCelebrated, setHasCelebrated] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [exportFilter, setExportFilter] = useState("all");
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState({ key: "row_index", direction: "asc" });
+  const [monthlyVolumeGb, setMonthlyVolumeGb] = useState(100);
+  const [costPerGb, setCostPerGb] = useState(DEFAULT_COST_PER_GB);
+  const [serverEstimate, setServerEstimate] = useState(null);
 
-  const activeMode = MODES[mode];
-  const charsLeft = MAX_CHARS - input.length;
-  const canTranslate = input.trim().length > 0 && input.length <= MAX_CHARS && !loading;
+  const summary = job?.summary;
+  const localEstimate = useMemo(
+    () => calculateEstimate(summary, monthlyVolumeGb, costPerGb),
+    [summary, monthlyVolumeGb, costPerGb],
+  );
+  const estimate = serverEstimate || localEstimate;
 
-  useEffect(() => {
-    getExamples().then(setExamples);
-  }, []);
-
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const sharedInput = params.get("text");
-    const sharedOutput = params.get("output");
-    const sharedMode = params.get("mode");
-
-    if (sharedMode && MODES[sharedMode]) setMode(sharedMode);
-    if (sharedInput) setInput(sharedInput.slice(0, MAX_CHARS));
-    if (sharedOutput) setOutput(sharedOutput);
-  }, []);
-
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setExampleIndex((current) => (current + 1) % examples.length);
-    }, 3600);
-    return () => window.clearInterval(timer);
-  }, [examples.length]);
-
-  async function handleTranslate(event) {
-    event?.preventDefault();
-    if (!canTranslate) return;
-
-    setLoading(true);
-    setError("");
-    setCopyState("");
-    setSharedState("");
-    setFeedback("");
-
-    try {
-      const result = await translateText({
-        text: input,
-        direction: mode,
-        include_glossary: true,
-      });
-
-      setOutput(result.translated_text);
-      setTranslationId(result.translation_id);
-      setGlossary(result.glossary || []);
-      setExplainOpen(Boolean(result.glossary?.length));
-
-      if (!hasCelebrated) {
-        confetti({
-          particleCount: 80,
-          spread: 64,
-          origin: { y: 0.68 },
-          colors: ["#7C3AED", "#EC4899", "#10B981", "#F9FAFB"],
-        });
-        setHasCelebrated(true);
+  const filteredResults = useMemo(() => {
+    const searchNeedle = search.trim().toLowerCase();
+    const base = (job?.results || []).filter((result) => normalizeResultFilter(result, categoryFilter));
+    const searched = searchNeedle ? base.filter((result) => resultSearchText(result).includes(searchNeedle)) : base;
+    const sorted = [...searched].sort((a, b) => {
+      const direction = sort.direction === "asc" ? 1 : -1;
+      const aValue = a[sort.key] ?? "";
+      const bValue = b[sort.key] ?? "";
+      if (typeof aValue === "number" && typeof bValue === "number") {
+        return (aValue - bValue) * direction;
       }
-    } catch (translationError) {
-      setError(translationError.message || "Translation failed. Try again.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  function handleSwap() {
-    if (mode === "to_standard") {
-      setMode("to_genz");
-    } else {
-      setMode("to_standard");
-      if (output) setInput(output.slice(0, MAX_CHARS));
-    }
-  }
-
-  async function handleCopy() {
-    if (!output) return;
-    await navigator.clipboard.writeText(output);
-    setCopyState("Copied");
-    window.setTimeout(() => setCopyState(""), 1600);
-  }
-
-  async function handleShare() {
-    if (!output) return;
-    const params = new URLSearchParams({
-      mode,
-      text: input,
-      output,
+      return String(aValue).localeCompare(String(bValue)) * direction;
     });
-    const shareUrl = `${window.location.origin}${window.location.pathname}?${params.toString()}`;
+    return sorted;
+  }, [categoryFilter, job?.results, search, sort]);
 
-    if (navigator.share) {
-      await navigator.share({
-        title: "VibeCheck translation",
-        text: output,
-        url: shareUrl,
+  useEffect(() => {
+    if (!job?.job_id || !summary) return;
+
+    let isCurrent = true;
+    estimateJob(job.job_id, { monthly_volume_gb: monthlyVolumeGb, cost_per_gb: costPerGb })
+      .then((payload) => {
+        if (isCurrent) setServerEstimate(payload);
+      })
+      .catch(() => {
+        if (isCurrent) setServerEstimate(null);
       });
+
+    return () => {
+      isCurrent = false;
+    };
+  }, [costPerGb, job?.job_id, monthlyVolumeGb, summary]);
+
+  function updateSort(key) {
+    setSort((current) => {
+      if (current.key !== key) return { key, direction: "desc" };
+      return { key, direction: current.direction === "asc" ? "desc" : "asc" };
+    });
+  }
+
+  async function finishWithJob(nextJob) {
+    const totalRows = nextJob.rows_total || nextJob.results?.length || 0;
+    const steps = Math.min(12, Math.max(4, totalRows));
+    for (let step = 1; step <= steps; step += 1) {
+      setProcessing({
+        jobId: nextJob.job_id,
+        status: "processing",
+        rowsProcessed: Math.ceil((totalRows * step) / steps),
+        rowsTotal: totalRows,
+      });
+      await sleep(55);
+    }
+    setJob(nextJob);
+    setView("dashboard");
+    setProcessing(null);
+    setCategoryFilter("all");
+    setSearch("");
+  }
+
+  async function pollJob(jobId, rowsTotal) {
+    for (let attempt = 0; attempt < 90; attempt += 1) {
+      const status = await getJobStatus(jobId);
+      setProcessing({
+        jobId,
+        status: status.status,
+        rowsProcessed: status.rows_processed || 0,
+        rowsTotal: status.rows_total || rowsTotal,
+      });
+
+      if (status.status === "complete") {
+        const completedJob = await getJob(jobId);
+        setJob(completedJob);
+        setView("dashboard");
+        setProcessing(null);
+        return;
+      }
+
+      if (status.status === "error") {
+        throw new Error(status.error || "Classification failed.");
+      }
+
+      await sleep(900);
+    }
+
+    throw new Error("The job is taking longer than expected. Try a smaller file.");
+  }
+
+  async function handleFile(file) {
+    if (!file) return;
+    setError("");
+
+    const isSupported = /\.(csv|json)$/i.test(file.name);
+    if (!isSupported) {
+      setError("Upload a CSV or JSON file.");
+      return;
+    }
+    if (file.size > MAX_FILE_BYTES) {
+      setError("File must be 5MB or smaller.");
       return;
     }
 
-    await navigator.clipboard.writeText(shareUrl);
-    setSharedState("Link copied");
-    window.setTimeout(() => setSharedState(""), 1600);
+    setView("processing");
+    setProcessing({ status: "uploading", rowsProcessed: 0, rowsTotal: 0 });
+
+    try {
+      const content = await file.text();
+      const response = await uploadLogFile({
+        filename: file.name,
+        content,
+        sizeBytes: file.size,
+      });
+
+      if (response.job) {
+        await finishWithJob(response.job);
+      } else {
+        setProcessing({
+          jobId: response.job_id,
+          status: response.status,
+          rowsProcessed: 0,
+          rowsTotal: response.rows_total,
+        });
+        await pollJob(response.job_id, response.rows_total);
+      }
+    } catch (uploadError) {
+      setError(uploadError.message || "Upload failed.");
+      setView("upload");
+      setProcessing(null);
+    }
   }
 
-  async function handleFeedback(rating) {
-    setFeedback(rating);
-    await submitFeedback({ translation_id: translationId, rating });
+  function handleDrop(event) {
+    event.preventDefault();
+    setIsDragging(false);
+    handleFile(event.dataTransfer.files?.[0]);
   }
+
+  function handleDemo() {
+    const demoFile = new File([DEMO_LOGS], "sample-security-logs.csv", { type: "text/csv" });
+    handleFile(demoFile);
+  }
+
+  function handleExport(format) {
+    if (!job) return;
+    const rows = (job.results || []).filter((result) => normalizeResultFilter(result, exportFilter)).map(exportRow);
+    const basename = `${job.filename.replace(/\.[^.]+$/, "")}-${exportFilter}`;
+
+    if (format === "json") {
+      downloadFile(`${basename}.json`, JSON.stringify(rows, null, 2), "application/json");
+      return;
+    }
+
+    downloadFile(`${basename}.csv`, toCsv(rows), "text/csv");
+  }
+
+  const progressPercent = processing?.rowsTotal
+    ? Math.round((processing.rowsProcessed / processing.rowsTotal) * 100)
+    : processing?.status === "uploading"
+      ? 12
+      : 0;
 
   return (
-    <div className="app-shell" style={{ "--mode-accent": activeMode.accent }}>
-      <header className="site-header">
-        <a className="brand" href="#top" aria-label="VibeCheck home">
-          <span className="brand-bolt" aria-hidden="true" />
-          <span>VibeCheck</span>
+    <div className="app-shell">
+      <header className="topbar">
+        <a className="brand" href="/" aria-label="Smart Log Noise Reducer">
+          <span className="brand-mark" aria-hidden="true">
+            <ShieldCheck size={19} />
+          </span>
+          <span>Smart Log Noise Reducer</span>
         </a>
-        <nav className="nav-links" aria-label="Primary navigation">
-          <a href="#top">Home</a>
-          <a href="#about">About</a>
-          <a href="https://github.com/" target="_blank" rel="noreferrer">
-            <Github size={16} aria-hidden="true" />
-            GitHub
-          </a>
-        </nav>
+        <div className="system-status">
+          <span aria-hidden="true" />
+          Vercel-ready API
+        </div>
       </header>
 
-      <main id="top">
-        <section className="hero-layout" aria-labelledby="hero-title">
-          <div className="hero-copy">
-            <p className="eyebrow">Gen Z & Gen Alpha translator</p>
-            <h1 id="hero-title">
-              Speak Every <span>Generation</span>
-            </h1>
-            <p className="hero-subtitle">Translate between standard English and Gen Z or Gen Alpha slang instantly.</p>
-            <div className="hero-metrics" aria-label="Product goals">
-              <span>3 modes</span>
-              <span>1000 chars</span>
-              <span>Glossary built in</span>
+      <main className="workspace">
+        {view === "upload" && (
+          <section className="upload-layout" aria-labelledby="upload-title">
+            <div className="upload-copy">
+              <p className="eyebrow">Security telemetry triage</p>
+              <h1 id="upload-title">Find the logs worth sending to your SIEM.</h1>
+              <p>
+                Upload sample telemetry and review classified rows, explanations, export-ready subsets, and projected
+                ingestion savings.
+              </p>
+              <div className="metric-row" aria-label="Application targets">
+                <span>CSV / JSON</span>
+                <span>5MB files</span>
+                <span>$2.76 default per GB</span>
+              </div>
             </div>
-            <a className="scroll-cue" href="#translator" aria-label="Jump to translator">
-              <ArrowDown size={18} aria-hidden="true" />
-            </a>
-          </div>
 
-          <div className="visual-panel" aria-hidden="true">
-            <img src={vibeGrid} alt="" />
-            <div className="signal-card top-card">No cap, that launch plan ate.</div>
-            <div className="signal-card bottom-card">Standard: The plan was excellent.</div>
-          </div>
-        </section>
-
-        <section id="translator" className="translator-section" aria-label="Translator">
-          <div className="mode-tabs" role="tablist" aria-label="Translation modes">
-            {Object.entries(MODES).map(([key, item]) => {
-              const Icon = item.icon;
-              const isActive = mode === key;
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  role="tab"
-                  aria-selected={isActive}
-                  className={isActive ? "mode-tab active" : "mode-tab"}
-                  onClick={() => setMode(key)}
-                >
-                  <Icon size={18} aria-hidden="true" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <form className="translator-grid" onSubmit={handleTranslate}>
-            <div className="panel input-panel">
-              <div className="panel-heading">
-                <div>
-                  <p>{activeMode.eyebrow}</p>
-                  <h2>Input</h2>
+            <div className="upload-stack">
+              <div
+                className={isDragging ? "dropzone dragging" : "dropzone"}
+                onDragEnter={(event) => {
+                  event.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragOver={(event) => event.preventDefault()}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+              >
+                <UploadCloud size={34} aria-hidden="true" />
+                <strong>Upload logs</strong>
+                <span>CSV or JSON, max 5MB</span>
+                <div className="dropzone-actions">
+                  <button className="primary-button" type="button" onClick={() => fileInputRef.current?.click()}>
+                    <UploadCloud size={17} aria-hidden="true" />
+                    Choose file
+                  </button>
+                  <button className="secondary-button" type="button" onClick={handleDemo}>
+                    <DatabaseZap size={17} aria-hidden="true" />
+                    Load sample
+                  </button>
                 </div>
-                <button className="icon-button" type="button" onClick={() => setInput(examples[exampleIndex])}>
-                  <RefreshCcw size={18} aria-hidden="true" />
-                  <span className="tooltip">Try example</span>
-                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".csv,.json,application/json,text/csv"
+                  onChange={(event) => handleFile(event.target.files?.[0])}
+                />
               </div>
-              <textarea
-                value={input}
-                maxLength={MAX_CHARS}
-                onChange={(event) => setInput(event.target.value)}
-                placeholder={`Try: ${examples[exampleIndex]}`}
-                aria-label="Text to translate"
-              />
-              <div className="panel-footer">
-                <span className={charsLeft < 80 ? "char-count warning" : "char-count"}>
-                  {input.length}/{MAX_CHARS}
-                </span>
-                <span>Conversation lines preserved</span>
-              </div>
-            </div>
 
-            <div className="swap-column">
-              <button className="swap-button" type="button" onClick={handleSwap} aria-label="Swap translation direction">
-                <ArrowRightLeft size={19} aria-hidden="true" />
+              {error && (
+                <div className="error-banner" role="alert">
+                  <AlertCircle size={18} aria-hidden="true" />
+                  {error}
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {view === "processing" && (
+          <section className="processing-panel" aria-live="polite">
+            <div className="spinner">
+              <Loader2 size={28} aria-hidden="true" />
+            </div>
+            <p className="eyebrow">Classification job</p>
+            <h1>{processing?.status === "uploading" ? "Parsing upload" : "Classifying log rows"}</h1>
+            <div className="progress-track">
+              <span style={{ width: `${Math.max(8, Math.min(100, progressPercent))}%` }} />
+            </div>
+            <p className="progress-copy">
+              {formatNumber(processing?.rowsProcessed || 0)} / {formatNumber(processing?.rowsTotal || 0)} rows
+              processed
+            </p>
+          </section>
+        )}
+
+        {view === "dashboard" && job && (
+          <>
+            <section className="dashboard-header">
+              <div>
+                <p className="eyebrow">Dashboard</p>
+                <h1>{job.filename}</h1>
+                <p>
+                  {formatNumber(job.rows_total)} rows classified in {job.duration_ms}ms
+                </p>
+              </div>
+              <button className="secondary-button" type="button" onClick={() => setView("upload")}>
+                <UploadCloud size={17} aria-hidden="true" />
+                New upload
               </button>
-            </div>
+            </section>
 
-            <div className="panel output-panel">
-              <div className="panel-heading">
+            <section className="summary-grid" aria-label="Classification summary">
+              <SummaryCard
+                icon={CheckCircle2}
+                label="Total rows"
+                value={formatNumber(summary.total_rows)}
+                detail={`${summary.reducible_percentage}% reducible`}
+                tone="neutral"
+              />
+              {Object.entries(CATEGORY_META).map(([category, meta]) => (
+                <SummaryCard
+                  key={category}
+                  icon={meta.icon}
+                  label={meta.label}
+                  value={formatNumber(summary.counts[category] || 0)}
+                  detail={`${summary.distribution[category]?.percentage || 0}% of upload`}
+                  tone={meta.shortLabel.toLowerCase()}
+                />
+              ))}
+              <SummaryCard
+                icon={CircleDollarSign}
+                label="Annual savings"
+                value={formatCurrency(estimate.annual_savings)}
+                detail={`${formatCurrency(estimate.monthly_savings)} monthly`}
+                tone="money"
+              />
+            </section>
+
+            <section className="dashboard-grid">
+              <article className="panel">
+                <div className="panel-heading">
+                  <div>
+                    <p className="eyebrow">Distribution</p>
+                    <h2>Signal mix</h2>
+                  </div>
+                  <Filter size={18} aria-hidden="true" />
+                </div>
+                <DonutChart summary={summary} />
+              </article>
+
+              <article className="panel">
+                <div className="panel-heading">
+                  <div>
+                    <p className="eyebrow">Estimator</p>
+                    <h2>SIEM spend impact</h2>
+                  </div>
+                  <CircleDollarSign size={18} aria-hidden="true" />
+                </div>
+                <div className="cost-grid">
+                  <label>
+                    Monthly volume (GB)
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      value={monthlyVolumeGb}
+                      onChange={(event) => setMonthlyVolumeGb(Number(event.target.value))}
+                    />
+                  </label>
+                  <label>
+                    Cost per GB
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={costPerGb}
+                      onChange={(event) => setCostPerGb(Number(event.target.value))}
+                    />
+                  </label>
+                </div>
+                <div className="savings-stack">
+                  <div>
+                    <span>Current monthly</span>
+                    <strong>{formatCurrency(estimate.monthly_current)}</strong>
+                  </div>
+                  <div>
+                    <span>Projected monthly</span>
+                    <strong>{formatCurrency(estimate.monthly_after)}</strong>
+                  </div>
+                  <div className="savings-highlight">
+                    <span>Projected annual savings</span>
+                    <strong>{formatCurrency(estimate.annual_savings)}</strong>
+                  </div>
+                </div>
+              </article>
+            </section>
+
+            <section className="table-panel">
+              <div className="table-toolbar">
                 <div>
-                  <p>{activeMode.helper}</p>
-                  <h2>Output</h2>
+                  <p className="eyebrow">Classified rows</p>
+                  <h2>Review and export</h2>
                 </div>
-                <div className="result-actions">
-                  <button className="icon-button" type="button" onClick={handleCopy} disabled={!output}>
-                    {copyState ? <Check size={18} aria-hidden="true" /> : <Copy size={18} aria-hidden="true" />}
-                    <span className="tooltip">{copyState || "Copy output"}</span>
-                  </button>
-                  <button className="icon-button" type="button" onClick={handleShare} disabled={!output}>
-                    <Share2 size={18} aria-hidden="true" />
-                    <span className="tooltip">{sharedState || "Share link"}</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className={output ? "output-box has-output" : "output-box"}>
-                <AnimatePresence mode="wait">
-                  {loading ? (
-                    <motion.div key="loading" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-                      <SkeletonOutput />
-                    </motion.div>
-                  ) : (
-                    <motion.div
-                      key={output || "empty"}
-                      initial={{ opacity: 0, y: 8 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={{ opacity: 0, y: -8 }}
-                      className="output-text"
-                    >
-                      {output ? <HighlightedText text={output} glossary={glossary} /> : "Your translated vibe lands here."}
-                    </motion.div>
-                  )}
-                </AnimatePresence>
-              </div>
-
-              {error ? <p className="error-message">{error}</p> : null}
-
-              <div className="output-controls">
-                <button className="explain-toggle" type="button" onClick={() => setExplainOpen((value) => !value)} disabled={!glossary.length}>
-                  <Wand2 size={17} aria-hidden="true" />
-                  Explain it
-                  <ChevronDown className={explainOpen ? "chevron open" : "chevron"} size={17} aria-hidden="true" />
-                </button>
-                <div className="feedback" aria-label="Translation feedback">
-                  <button
-                    type="button"
-                    className={feedback === "up" ? "selected" : ""}
-                    onClick={() => handleFeedback("up")}
-                    disabled={!output}
-                    aria-label="Rate translation thumbs up"
-                  >
-                    <ThumbsUp size={17} aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    className={feedback === "down" ? "selected" : ""}
-                    onClick={() => handleFeedback("down")}
-                    disabled={!output}
-                    aria-label="Rate translation thumbs down"
-                  >
-                    <ThumbsDown size={17} aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-
-              <AnimatePresence initial={false}>
-                {explainOpen && glossary.length ? (
-                  <motion.div
-                    className="glossary"
-                    initial={{ height: 0, opacity: 0 }}
-                    animate={{ height: "auto", opacity: 1 }}
-                    exit={{ height: 0, opacity: 0 }}
-                  >
-                    {glossary.map((item) => (
-                      <article key={`${item.term}-${item.definition}`}>
-                        <h3>{item.term}</h3>
-                        <p>{item.definition}</p>
-                        <small>{item.origin}</small>
-                      </article>
+                <div className="toolbar-actions">
+                  <label className="search-box">
+                    <Search size={17} aria-hidden="true" />
+                    <input
+                      type="search"
+                      placeholder="Search logs"
+                      value={search}
+                      onChange={(event) => setSearch(event.target.value)}
+                    />
+                  </label>
+                  <select value={exportFilter} onChange={(event) => setExportFilter(event.target.value)}>
+                    {EXPORT_FILTERS.map((item) => (
+                      <option key={item.key} value={item.key}>
+                        {item.label}
+                      </option>
                     ))}
-                  </motion.div>
-                ) : null}
-              </AnimatePresence>
-            </div>
+                  </select>
+                  <button className="icon-button" type="button" onClick={() => handleExport("csv")} title="Export CSV">
+                    <FileSpreadsheet size={18} aria-hidden="true" />
+                  </button>
+                  <button className="icon-button" type="button" onClick={() => handleExport("json")} title="Export JSON">
+                    <FileJson size={18} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
 
-            <button className="translate-button" type="submit" disabled={!canTranslate}>
-              <Send size={18} aria-hidden="true" />
-              Translate
-            </button>
-          </form>
-        </section>
+              <div className="filter-tabs" role="tablist" aria-label="Category filters">
+                {FILTERS.map((filter) => (
+                  <button
+                    key={filter.key}
+                    type="button"
+                    className={categoryFilter === filter.key ? "active" : ""}
+                    onClick={() => setCategoryFilter(filter.key)}
+                  >
+                    {filter.label}
+                  </button>
+                ))}
+              </div>
 
-        <section id="about" className="about-section" aria-labelledby="about-title">
-          <div>
-            <p className="eyebrow">Built from the PRD</p>
-            <h2 id="about-title">For parents, marketers, educators, creators, and anyone decoding the timeline.</h2>
-          </div>
-          <div className="about-grid">
-            <article>
-              <h3>Bidirectional</h3>
-              <p>Translate standard English into Gen Z or Gen Alpha, then decode slang back into clear English.</p>
-            </article>
-            <article>
-              <h3>Conversation Aware</h3>
-              <p>Paste a short dialogue or chat thread and speaker labels stay intact line by line.</p>
-            </article>
-            <article>
-              <h3>Share Ready</h3>
-              <p>Copy the output or generate a shareable URL with the translation embedded.</p>
-            </article>
-          </div>
-        </section>
+              <div className="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>
+                        <SortButton
+                          active={sort.key === "row_index"}
+                          direction={sort.direction}
+                          onClick={() => updateSort("row_index")}
+                        >
+                          Row
+                        </SortButton>
+                      </th>
+                      <th>
+                        <SortButton
+                          active={sort.key === "classification"}
+                          direction={sort.direction}
+                          onClick={() => updateSort("classification")}
+                        >
+                          Classification
+                        </SortButton>
+                      </th>
+                      <th>Explanation</th>
+                      <th>
+                        <SortButton
+                          active={sort.key === "confidence_score"}
+                          direction={sort.direction}
+                          onClick={() => updateSort("confidence_score")}
+                        >
+                          Confidence
+                        </SortButton>
+                      </th>
+                      <th>Original log</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredResults.map((result) => {
+                      const meta = CATEGORY_META[result.classification];
+                      return (
+                        <tr key={result.row_index}>
+                          <td>{result.row_index + 1}</td>
+                          <td>
+                            <span
+                              className="category-pill"
+                              style={{ color: meta.color, background: meta.soft }}
+                            >
+                              {result.classification}
+                            </span>
+                          </td>
+                          <td>{result.explanation}</td>
+                          <td>
+                            <strong>{Math.round(result.confidence_score * 100)}%</strong>
+                          </td>
+                          <td>
+                            <div className="log-fields">
+                              {compactRow(result.original).map(([key, value]) => (
+                                <span key={`${result.row_index}-${key}`}>
+                                  <b>{key}</b>
+                                  {String(value)}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              {!filteredResults.length && (
+                <div className="empty-state">
+                  <Clock3 size={18} aria-hidden="true" />
+                  No rows match the current filter.
+                </div>
+              )}
+            </section>
+          </>
+        )}
       </main>
+
+      <footer className="footer">
+        <span>
+          <ArrowDownToLine size={15} aria-hidden="true" />
+          Vercel Functions + React
+        </span>
+        <span>Local heuristic classifier, ready for LLM provider wiring</span>
+      </footer>
     </div>
   );
 }

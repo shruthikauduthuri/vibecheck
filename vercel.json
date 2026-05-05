@@ -4,7 +4,7 @@
   "outputDirectory": "dist",
   "installCommand": "npm install",
   "functions": {
-    "api/*.py": {
+    "api/**/*.py": {
       "maxDuration": 10
     }
   }

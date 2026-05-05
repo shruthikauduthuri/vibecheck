@@ -1,37 +1,56 @@
 import axios from "axios";
-import { translateLocally, EXAMPLE_PROMPTS } from "./localTranslator.js";
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || "/api",
-  timeout: 6000,
+  timeout: 20000,
 });
 
-export async function getExamples() {
-  try {
-    const response = await api.get("/examples");
-    return response.data.examples || EXAMPLE_PROMPTS;
-  } catch {
-    return EXAMPLE_PROMPTS;
-  }
+function toApiError(error, fallback) {
+  const message = error.response?.data?.error || error.message || fallback;
+  return new Error(message);
 }
 
-export async function translateText(payload) {
+export async function uploadLogFile({ filename, content, sizeBytes }) {
   try {
-    const response = await api.post("/translate", payload);
+    const response = await api.post("/v1/upload", {
+      filename,
+      content,
+      size_bytes: sizeBytes,
+    });
     return response.data;
   } catch (error) {
-    if (error.response?.data?.error) {
-      throw new Error(error.response.data.error);
-    }
-    return translateLocally(payload.text, payload.direction);
+    throw toApiError(error, "Upload failed.");
   }
 }
 
-export async function submitFeedback(payload) {
+export async function getJob(jobId) {
   try {
-    await api.post("/feedback", payload);
-  } catch {
-    return { status: "queued-locally" };
+    const response = await api.get(`/v1/jobs/${jobId}`);
+    return response.data;
+  } catch (error) {
+    throw toApiError(error, "Job lookup failed.");
   }
-  return { status: "ok" };
+}
+
+export async function getJobStatus(jobId) {
+  try {
+    const response = await api.get(`/v1/jobs/${jobId}/status`);
+    return response.data;
+  } catch (error) {
+    throw toApiError(error, "Job status lookup failed.");
+  }
+}
+
+export async function estimateJob(jobId, payload) {
+  try {
+    const response = await api.post(`/v1/jobs/${jobId}/estimate`, payload);
+    return response.data;
+  } catch (error) {
+    throw toApiError(error, "Cost estimation failed.");
+  }
+}
+
+export function buildExportUrl(jobId, { format = "csv", filter = "all" } = {}) {
+  const params = new URLSearchParams({ format, filter });
+  return `${api.defaults.baseURL}/v1/jobs/${jobId}/export?${params.toString()}`;
 }
