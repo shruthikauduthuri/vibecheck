@@ -1,63 +1,70 @@
-# VibeCheck
+# Smart Log Noise Reducer
 
-VibeCheck is a PRD-driven MVP for translating between standard English and Gen Z or Gen Alpha slang. It includes a Vite + React frontend, a Flask API for local development, and Vercel Python Functions for hosted `/api/translate`, `/api/examples`, `/api/feedback`, and `/api/health` routes.
+Smart Log Noise Reducer is a full-stack React + Python application for triaging uploaded security telemetry. It accepts CSV or JSON logs, classifies each row as `High-Value`, `Low-Value`, or `Noise`, explains the decision, estimates SIEM savings, and exports filtered results.
+
+The app is configured for Vercel deployment. Local development uses a Flask API with an async in-memory job runner, while Vercel Functions use the same shared classification service for upload analysis.
+
+## Stack
+
+- Frontend: Vite, React, Axios, Lucide icons
+- Backend: Python, Flask for local API, Vercel Python Functions for hosted API
+- Deployment: Vercel (`vercel.json`)
+- Classifier: deterministic local heuristic service, structured so an LLM/LangChain backend can be wired behind the same job contract
 
 ## Run Locally
 
-Install frontend dependencies:
+Install dependencies:
 
 ```bash
 npm install
-```
-
-Install backend dependencies:
-
-```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r backend/requirements.txt
 ```
 
-Start the full app:
+Start the frontend and backend together:
 
 ```bash
 npm run dev
 ```
 
-Or start each side in its own terminal:
+The frontend runs at `http://localhost:5173` and proxies `/api` requests to `http://127.0.0.1:5001`.
 
-```bash
-npm run dev:api
-npm run dev:frontend
+## API
+
+- `GET /api/health` and `GET /health`
+- `POST /api/v1/upload`
+- `GET /api/v1/jobs/{job_id}`
+- `GET /api/v1/jobs/{job_id}/status`
+- `GET /api/v1/jobs/{job_id}/export?format=csv|json&filter=all|high|clean`
+- `POST /api/v1/jobs/{job_id}/estimate`
+
+The upload endpoint accepts JSON:
+
+```json
+{
+  "filename": "security-logs.csv",
+  "content": "timestamp,source,severity,event,message\n...",
+  "size_bytes": 1234
+}
 ```
-
-The frontend runs at `http://localhost:5173` and proxies `/api` calls to `http://127.0.0.1:5001`.
 
 ## Deploy to Vercel
 
-The repo includes `vercel.json` and `/api/*.py` functions, so Vercel can build the Vite app and host the API on the same domain.
+The repository includes Vercel configuration for the Vite app and Python Functions:
 
 ```bash
-npx vercel login
 npx vercel --prod
 ```
 
-When Vercel asks for project settings, keep the detected Vite defaults:
+Keep the detected project settings:
 
 - Build command: `npm run build`
 - Output directory: `dist`
 - Install command: `npm install`
 
-The hosted frontend will call same-origin API routes such as `/api/translate`, so no public API URL is required.
-
-## MVP Coverage
-
-- Bidirectional modes: English to Gen Z, English to Gen Alpha, slang to standard English.
-- Conversation-aware line preservation with speaker labels.
-- Explanation panel with glossary terms and origin notes.
-- Copy, share-link, feedback, loading skeleton, first-success confetti, rotating prompts, and character counter.
-- Responsive dark UI using the PRD design tokens.
-
 ## Notes
 
-The backend currently uses deterministic local demo translation logic so the site works without an AI provider key. The API shape is ready for a Claude integration behind the existing `/api/translate` endpoint.
+- Files are limited to 5MB and 50,000 rows.
+- Local jobs are stored in memory with a one-hour TTL expectation.
+- The hosted Vercel upload function returns completed results in a single response to avoid relying on serverless process persistence.
