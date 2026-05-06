@@ -4,17 +4,22 @@ import csv
 import io
 import json
 import math
+import os
 import re
 import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 50_000
 DEFAULT_COST_PER_GB = 2.76
 JOB_TTL_SECONDS = 60 * 60
 BATCH_SIZE = 20
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 CATEGORY_HIGH = "High-Value"
 CATEGORY_LOW = "Low-Value"
@@ -55,6 +60,10 @@ LOW_VALUE_PATTERNS: Sequence[Tuple[str, str, int]] = (
 
 class LogReducerError(ValueError):
     """Raised for user-correctable ingestion or export errors."""
+
+
+class ReportGenerationError(RuntimeError):
+    """Raised when an LLM report request fails."""
 
 
 def utc_now() -> datetime:
@@ -396,3 +405,186 @@ def render_export(results: Sequence[Dict[str, object]], file_format: str) -> Tup
     if normalized == "csv":
         return render_csv_export(results), "text/csv"
     raise LogReducerError("Export format must be csv or json.")
+
+
+def top_signals(results: Sequence[Dict[str, object]], limit: int = 5) -> List[Dict[str, object]]:
+    counts: Dict[str, int] = {}
+    for result in results:
+        for signal in result.get("signals", []) if isinstance(result.get("signals"), list) else []:
+            key = str(signal)
+            counts[key] = counts.get(key, 0) + 1
+    return [
+        {"signal": signal, "count": count}
+        for signal, count in sorted(counts.items(), key=lambda item: item[1], reverse=True)[:limit]
+    ]
+
+
+def category_examples(results: Sequence[Dict[str, object]], category: str, limit: int = 3) -> List[Dict[str, object]]:
+    examples: List[Dict[str, object]] = []
+    for result in results:
+        if result.get("classification") != category:
+            continue
+        examples.append(
+            {
+                "row_index": result.get("row_index"),
+                "confidence_score": result.get("confidence_score"),
+                "signals": result.get("signals", []),
+                "explanation": result.get("explanation"),
+            }
+        )
+        if len(examples) == limit:
+            break
+    return examples
+
+
+def compact_report_context(
+    job: Dict[str, Any],
+    monthly_volume_gb: float,
+    cost_per_gb: float,
+) -> Dict[str, object]:
+    summary = job.get("summary") if isinstance(job.get("summary"), dict) else summarize_results(job.get("results", []))
+    results = job.get("results", []) if isinstance(job.get("results"), list) else []
+    reducible_percentage = float(summary.get("reducible_percentage", 0)) if isinstance(summary, dict) else 0
+    estimate = estimate_savings(monthly_volume_gb, cost_per_gb, reducible_percentage)
+
+    return {
+        "filename": job.get("filename", "uploaded-logs"),
+        "rows_total": job.get("rows_total", len(results)),
+        "summary": summary,
+        "cost_inputs": {
+            "monthly_volume_gb": monthly_volume_gb,
+            "cost_per_gb": cost_per_gb,
+        },
+        "cost_estimate": estimate,
+        "top_signals": top_signals(results),
+        "examples": {
+            CATEGORY_HIGH: category_examples(results, CATEGORY_HIGH),
+            CATEGORY_LOW: category_examples(results, CATEGORY_LOW),
+            CATEGORY_NOISE: category_examples(results, CATEGORY_NOISE),
+        },
+    }
+
+
+def build_report_prompt(context: Dict[str, object]) -> str:
+    return (
+        "You are a senior security data pipeline engineer. Write a concise SIEM cost optimization report "
+        "for a security engineering audience. Use only the provided classification summary and sanitized "
+        "signals; do not invent vendors, incidents, or compliance claims.\n\n"
+        "Return Markdown with these exact sections:\n"
+        "## Executive Summary\n"
+        "## Key Findings\n"
+        "## SIEM Cost Impact\n"
+        "## Recommended Routing Policy\n"
+        "## Follow-Up Actions\n\n"
+        "Keep it under 450 words, make recommendations concrete, and call out any uncertainty from sample size.\n\n"
+        f"Analysis context JSON:\n{json.dumps(context, ensure_ascii=False, indent=2)}"
+    )
+
+
+def extract_gemini_text(response_payload: Dict[str, Any]) -> str:
+    candidates = response_payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise ReportGenerationError("Gemini returned no report candidates.")
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text = "\n".join(part.get("text", "") for part in parts if isinstance(part, dict)).strip()
+    if not text:
+        raise ReportGenerationError("Gemini returned an empty report.")
+    return text
+
+
+def generate_gemini_report(prompt: str, api_key: str, model: str = GEMINI_MODEL) -> str:
+    url = GEMINI_ENDPOINT.format(model=model)
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.25,
+            "topP": 0.9,
+            "maxOutputTokens": 1400,
+        },
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            response_payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise ReportGenerationError(f"Gemini API request failed with HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise ReportGenerationError(f"Gemini API request failed: {exc}") from exc
+
+    return extract_gemini_text(response_payload)
+
+
+def fallback_report(context: Dict[str, object]) -> str:
+    summary = context.get("summary") if isinstance(context.get("summary"), dict) else {}
+    counts = summary.get("counts", {}) if isinstance(summary.get("counts"), dict) else {}
+    estimate = context.get("cost_estimate") if isinstance(context.get("cost_estimate"), dict) else {}
+    top = context.get("top_signals") if isinstance(context.get("top_signals"), list) else []
+    top_signal_text = ", ".join(str(item.get("signal")) for item in top[:3] if isinstance(item, dict)) or "mixed signals"
+
+    return (
+        "## Executive Summary\n"
+        f"The uploaded sample contains {context.get('rows_total', 0)} classified rows. "
+        f"{summary.get('reducible_percentage', 0)}% were identified as Low-Value or Noise, making them candidates "
+        "for lower-cost routing after validation.\n\n"
+        "## Key Findings\n"
+        f"- High-Value rows: {counts.get(CATEGORY_HIGH, 0)}\n"
+        f"- Low-Value rows: {counts.get(CATEGORY_LOW, 0)}\n"
+        f"- Noise rows: {counts.get(CATEGORY_NOISE, 0)}\n"
+        f"- Common signals: {top_signal_text}\n\n"
+        "## SIEM Cost Impact\n"
+        f"At the configured volume and ingestion price, estimated annual savings are "
+        f"${estimate.get('annual_savings', 0):,.2f}. Treat this as directional until tested against production volume.\n\n"
+        "## Recommended Routing Policy\n"
+        "Route High-Value rows to the SIEM, send Low-Value rows to searchable warm storage, and suppress or archive Noise rows.\n\n"
+        "## Follow-Up Actions\n"
+        "Validate the labels with a security engineer, expand the sample window, and convert repeated Noise signatures into explicit routing rules."
+    )
+
+
+def generate_report_for_job(
+    job: Dict[str, Any],
+    monthly_volume_gb: float,
+    cost_per_gb: float,
+    api_key: str | None = None,
+) -> Dict[str, object]:
+    context = compact_report_context(job, monthly_volume_gb, cost_per_gb)
+    prompt = build_report_prompt(context)
+    selected_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+
+    if not selected_key:
+        return {
+            "report": fallback_report(context),
+            "source": "local-fallback",
+            "model": None,
+            "generated_at": iso_now(),
+            "warning": "GEMINI_API_KEY is not configured, so a deterministic fallback report was generated.",
+        }
+
+    try:
+        report = generate_gemini_report(prompt, selected_key)
+    except ReportGenerationError as exc:
+        return {
+            "report": fallback_report(context),
+            "source": "local-fallback",
+            "model": None,
+            "generated_at": iso_now(),
+            "warning": str(exc),
+        }
+
+    return {
+        "report": report,
+        "source": "gemini",
+        "model": GEMINI_MODEL,
+        "generated_at": iso_now(),
+    }

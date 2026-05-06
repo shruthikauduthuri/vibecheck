@@ -50,6 +50,15 @@ export async function estimateJob(jobId, payload) {
   }
 }
 
+export async function generateReport(payload) {
+  try {
+    const response = await api.post("/v1/report", payload);
+    return response.data;
+  } catch (error) {
+    throw toApiError(error, "Report generation failed.");
+  }
+}
+
 export function buildExportUrl(jobId, { format = "csv", filter = "all" } = {}) {
   const params = new URLSearchParams({ format, filter });
   return `${api.defaults.baseURL}/v1/jobs/${jobId}/export?${params.toString()}`;

@@ -7,6 +7,7 @@ import {
   Clock3,
   DatabaseZap,
   Download,
+  FileText,
   FileJson,
   FileSpreadsheet,
   Filter,
@@ -14,9 +15,10 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   UploadCloud,
 } from "lucide-react";
-import { estimateJob, getJob, getJobStatus, uploadLogFile } from "./api.js";
+import { estimateJob, generateReport, getJob, getJobStatus, uploadLogFile } from "./api.js";
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_COST_PER_GB = 2.76;
@@ -239,6 +241,9 @@ export default function App() {
   const [monthlyVolumeGb, setMonthlyVolumeGb] = useState(100);
   const [costPerGb, setCostPerGb] = useState(DEFAULT_COST_PER_GB);
   const [serverEstimate, setServerEstimate] = useState(null);
+  const [report, setReport] = useState(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState("");
 
   const summary = job?.summary;
   const localEstimate = useMemo(
@@ -280,6 +285,11 @@ export default function App() {
     };
   }, [costPerGb, job?.job_id, monthlyVolumeGb, summary]);
 
+  useEffect(() => {
+    setReport(null);
+    setReportError("");
+  }, [costPerGb, job?.job_id, monthlyVolumeGb]);
+
   function updateSort(key) {
     setSort((current) => {
       if (current.key !== key) return { key, direction: "desc" };
@@ -304,6 +314,8 @@ export default function App() {
     setProcessing(null);
     setCategoryFilter("all");
     setSearch("");
+    setReport(null);
+    setReportError("");
   }
 
   async function pollJob(jobId, rowsTotal) {
@@ -321,6 +333,8 @@ export default function App() {
         setJob(completedJob);
         setView("dashboard");
         setProcessing(null);
+        setReport(null);
+        setReportError("");
         return;
       }
 
@@ -399,6 +413,31 @@ export default function App() {
     }
 
     downloadFile(`${basename}.csv`, toCsv(rows), "text/csv");
+  }
+
+  async function handleGenerateReport() {
+    if (!job || reportLoading) return;
+    setReportLoading(true);
+    setReportError("");
+
+    try {
+      const nextReport = await generateReport({
+        job,
+        monthly_volume_gb: monthlyVolumeGb,
+        cost_per_gb: costPerGb,
+      });
+      setReport(nextReport);
+    } catch (generationError) {
+      setReportError(generationError.message || "Report generation failed.");
+    } finally {
+      setReportLoading(false);
+    }
+  }
+
+  function handleReportDownload() {
+    if (!report?.report || !job) return;
+    const basename = job.filename.replace(/\.[^.]+$/, "");
+    downloadFile(`${basename}-siem-report.md`, report.report, "text/markdown");
   }
 
   const progressPercent = processing?.rowsTotal
@@ -596,6 +635,63 @@ export default function App() {
               </article>
             </section>
 
+            <section className="report-panel">
+              <div className="panel-heading report-heading">
+                <div>
+                  <p className="eyebrow">LLM report</p>
+                  <h2>SIEM optimization summary</h2>
+                </div>
+                <div className="report-actions">
+                  {report?.report && (
+                    <button className="secondary-button" type="button" onClick={handleReportDownload}>
+                      <Download size={17} aria-hidden="true" />
+                      Markdown
+                    </button>
+                  )}
+                  <button className="primary-button" type="button" onClick={handleGenerateReport} disabled={reportLoading}>
+                    {reportLoading ? (
+                      <Loader2 className="button-spinner" size={17} aria-hidden="true" />
+                    ) : (
+                      <Sparkles size={17} aria-hidden="true" />
+                    )}
+                    {reportLoading ? "Generating" : "Generate report"}
+                  </button>
+                </div>
+              </div>
+
+              {reportError && (
+                <div className="error-banner" role="alert">
+                  <AlertCircle size={18} aria-hidden="true" />
+                  {reportError}
+                </div>
+              )}
+
+              {report?.warning && (
+                <div className="report-warning" role="status">
+                  <AlertCircle size={17} aria-hidden="true" />
+                  {report.warning}
+                </div>
+              )}
+
+              {report?.report ? (
+                <>
+                  <div className="report-meta">
+                    <span>
+                      <FileText size={15} aria-hidden="true" />
+                      {report.source === "gemini" ? report.model : "Fallback report"}
+                    </span>
+                    <span>{new Date(report.generated_at).toLocaleString()}</span>
+                  </div>
+                  <article className="report-body">{report.report}</article>
+                </>
+              ) : (
+                <div className="report-empty">
+                  <FileText size={20} aria-hidden="true" />
+                  <span>Generate an executive report from the classified rows and cost estimate.</span>
+                </div>
+              )}
+            </section>
+
             <section className="table-panel">
               <div className="table-toolbar">
                 <div>
@@ -721,10 +817,6 @@ export default function App() {
           </>
         )}
       </main>
-
-      <footer className="footer">
-        <span>Local heuristic classifier, ready for LLM provider wiring</span>
-      </footer>
     </div>
   );
 }

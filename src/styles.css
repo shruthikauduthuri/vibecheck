@@ -67,8 +67,7 @@ a {
 }
 
 .topbar,
-.workspace,
-.footer {
+.workspace {
   width: min(1240px, calc(100% - 32px));
   margin: 0 auto;
 }
@@ -87,8 +86,7 @@ a {
 .panel-heading,
 .toolbar-actions,
 .filter-tabs,
-.summary-card,
-.footer span {
+.summary-card {
   display: flex;
   align-items: center;
 }
@@ -189,6 +187,7 @@ h2 {
 .dropzone,
 .processing-panel,
 .panel,
+.report-panel,
 .table-panel,
 .summary-card,
 .error-banner {
@@ -423,6 +422,7 @@ h2 {
 }
 
 .panel,
+.report-panel,
 .table-panel {
   padding: 20px;
   box-shadow: none;
@@ -587,6 +587,82 @@ select:focus {
   background: #eaf7f4;
 }
 
+.report-panel {
+  margin-bottom: 16px;
+}
+
+.report-heading {
+  align-items: flex-start;
+}
+
+.report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.button-spinner {
+  animation: spin 1s linear infinite;
+}
+
+.report-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin-bottom: 14px;
+  padding: 11px 12px;
+  border: 1px solid #f0d7a4;
+  border-radius: 8px;
+  background: #fff7e6;
+  color: #7c5414;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  color: var(--ink-soft);
+  font-size: 0.86rem;
+}
+
+.report-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.report-body,
+.report-empty {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfaf7;
+}
+
+.report-body {
+  max-height: 460px;
+  overflow: auto;
+  padding: 18px;
+  color: var(--ink);
+  font-size: 0.95rem;
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+
+.report-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 96px;
+  color: var(--ink-soft);
+}
+
 .table-panel {
   overflow: hidden;
 }
@@ -739,20 +815,6 @@ td {
   color: var(--ink-soft);
 }
 
-.footer {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 16px;
-  padding: 0 0 28px;
-  color: var(--ink-soft);
-  font-size: 0.88rem;
-}
-
-.footer span {
-  gap: 7px;
-}
-
 @keyframes spin {
   to {
     transform: rotate(360deg);
@@ -774,7 +836,7 @@ td {
   .topbar,
   .dashboard-header,
   .table-toolbar,
-  .footer {
+  .report-heading {
     align-items: flex-start;
     flex-direction: column;
   }
