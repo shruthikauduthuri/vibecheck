@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
-  ArrowDownToLine,
   BarChart3,
   CheckCircle2,
   CircleDollarSign,
@@ -417,10 +416,6 @@ export default function App() {
           </span>
           <span>Smart Log Noise Reducer</span>
         </a>
-        <div className="system-status">
-          <span aria-hidden="true" />
-          Vercel-ready API
-        </div>
       </header>
 
       <main className="workspace">
@@ -728,10 +723,6 @@ export default function App() {
       </main>
 
       <footer className="footer">
-        <span>
-          <ArrowDownToLine size={15} aria-hidden="true" />
-          Vercel Functions + React
-        </span>
         <span>Local heuristic classifier, ready for LLM provider wiring</span>
       </footer>
     </div>
