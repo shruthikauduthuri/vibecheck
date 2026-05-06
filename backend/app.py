@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -25,7 +26,6 @@ from backend.log_noise_reducer import (
     estimate_savings,
     estimate_seconds,
     filter_results,
-    generate_report_for_job,
     parse_log_content,
     render_export,
 )
@@ -84,7 +84,7 @@ class JobStore:
 jobs = JobStore()
 
 
-def read_upload_payload() -> tuple[str, str, int]:
+def read_upload_payload() -> tuple[str, str | bytes, int]:
     if "file" in request.files:
         uploaded = request.files["file"]
         content = uploaded.read().decode("utf-8", errors="replace")
@@ -92,6 +92,11 @@ def read_upload_payload() -> tuple[str, str, int]:
 
     payload = request.get_json(silent=True) or {}
     filename = str(payload.get("filename") or "uploaded-logs.csv")
+    if payload.get("content_base64"):
+        content = base64.b64decode(str(payload["content_base64"]))
+        size_bytes = int(payload.get("size_bytes") or len(content))
+        return filename, content, size_bytes
+
     content = str(payload.get("content") or "")
     size_bytes = int(payload.get("size_bytes") or len(content.encode("utf-8")))
     return filename, content, size_bytes
@@ -227,36 +232,6 @@ def estimate_job(job_id: str) -> Response:
             **estimate_savings(monthly_volume_gb, cost_per_gb, reducible_percentage),
         }
     )
-
-
-def report_payload_inputs() -> tuple[float, float]:
-    payload = request.get_json(silent=True) or {}
-    return (
-        float(payload.get("monthly_volume_gb", 100)),
-        float(payload.get("cost_per_gb", DEFAULT_COST_PER_GB)),
-    )
-
-
-@app.post("/api/v1/report")
-def generate_report() -> Response:
-    payload = request.get_json(silent=True) or {}
-    job = payload.get("job")
-    if not isinstance(job, dict):
-        return jsonify({"error": "Job payload is required."}), 400
-
-    monthly_volume_gb = float(payload.get("monthly_volume_gb", 100))
-    cost_per_gb = float(payload.get("cost_per_gb", DEFAULT_COST_PER_GB))
-    return jsonify(generate_report_for_job(job, monthly_volume_gb, cost_per_gb))
-
-
-@app.post("/api/v1/jobs/<job_id>/report")
-def generate_job_report(job_id: str) -> Response:
-    job = jobs.get(job_id)
-    if not job:
-        return jsonify({"error": "Job not found or expired."}), 404
-
-    monthly_volume_gb, cost_per_gb = report_payload_inputs()
-    return jsonify(generate_report_for_job(job, monthly_volume_gb, cost_per_gb))
 
 
 if __name__ == "__main__":

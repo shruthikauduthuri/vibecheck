@@ -6,8 +6,6 @@ import {
   CircleDollarSign,
   Clock3,
   DatabaseZap,
-  Download,
-  FileText,
   FileJson,
   FileSpreadsheet,
   Filter,
@@ -15,10 +13,9 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   UploadCloud,
 } from "lucide-react";
-import { estimateJob, generateReport, getJob, getJobStatus, uploadLogFile } from "./api.js";
+import { estimateJob, getJob, getJobStatus, uploadLogFile } from "./api.js";
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_COST_PER_GB = 2.76;
@@ -74,6 +71,17 @@ function sleep(ms) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function arrayBufferToBase64(buffer) {
+  let binary = "";
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    const chunk = bytes.subarray(index, index + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return window.btoa(binary);
+}
+
 function formatCurrency(value) {
   return new Intl.NumberFormat("en-US", {
     style: "currency",
@@ -84,6 +92,12 @@ function formatCurrency(value) {
 
 function formatNumber(value) {
   return new Intl.NumberFormat("en-US").format(value || 0);
+}
+
+function classifierLabel(job) {
+  if (job?.classifier_source === "gemini") return `Gemini AI classification (${job.classifier_model})`;
+  if (job?.classifier_source === "mixed") return "Gemini AI with local fallback";
+  return "Local fallback classification";
 }
 
 function normalizeResultFilter(result, filter) {
@@ -241,9 +255,6 @@ export default function App() {
   const [monthlyVolumeGb, setMonthlyVolumeGb] = useState(100);
   const [costPerGb, setCostPerGb] = useState(DEFAULT_COST_PER_GB);
   const [serverEstimate, setServerEstimate] = useState(null);
-  const [report, setReport] = useState(null);
-  const [reportLoading, setReportLoading] = useState(false);
-  const [reportError, setReportError] = useState("");
 
   const summary = job?.summary;
   const localEstimate = useMemo(
@@ -285,11 +296,6 @@ export default function App() {
     };
   }, [costPerGb, job?.job_id, monthlyVolumeGb, summary]);
 
-  useEffect(() => {
-    setReport(null);
-    setReportError("");
-  }, [costPerGb, job?.job_id, monthlyVolumeGb]);
-
   function updateSort(key) {
     setSort((current) => {
       if (current.key !== key) return { key, direction: "desc" };
@@ -314,8 +320,6 @@ export default function App() {
     setProcessing(null);
     setCategoryFilter("all");
     setSearch("");
-    setReport(null);
-    setReportError("");
   }
 
   async function pollJob(jobId, rowsTotal) {
@@ -333,8 +337,6 @@ export default function App() {
         setJob(completedJob);
         setView("dashboard");
         setProcessing(null);
-        setReport(null);
-        setReportError("");
         return;
       }
 
@@ -352,9 +354,10 @@ export default function App() {
     if (!file) return;
     setError("");
 
-    const isSupported = /\.(csv|json)$/i.test(file.name);
+    const isExcel = /\.xlsx$/i.test(file.name);
+    const isSupported = /\.(csv|json|xlsx)$/i.test(file.name);
     if (!isSupported) {
-      setError("Upload a CSV or JSON file.");
+      setError("Upload a CSV, JSON, or XLSX file.");
       return;
     }
     if (file.size > MAX_FILE_BYTES) {
@@ -366,10 +369,12 @@ export default function App() {
     setProcessing({ status: "uploading", rowsProcessed: 0, rowsTotal: 0 });
 
     try {
-      const content = await file.text();
+      const contentBase64 = isExcel ? arrayBufferToBase64(await file.arrayBuffer()) : "";
+      const content = isExcel ? "" : await file.text();
       const response = await uploadLogFile({
         filename: file.name,
         content,
+        contentBase64,
         sizeBytes: file.size,
       });
 
@@ -415,31 +420,6 @@ export default function App() {
     downloadFile(`${basename}.csv`, toCsv(rows), "text/csv");
   }
 
-  async function handleGenerateReport() {
-    if (!job || reportLoading) return;
-    setReportLoading(true);
-    setReportError("");
-
-    try {
-      const nextReport = await generateReport({
-        job,
-        monthly_volume_gb: monthlyVolumeGb,
-        cost_per_gb: costPerGb,
-      });
-      setReport(nextReport);
-    } catch (generationError) {
-      setReportError(generationError.message || "Report generation failed.");
-    } finally {
-      setReportLoading(false);
-    }
-  }
-
-  function handleReportDownload() {
-    if (!report?.report || !job) return;
-    const basename = job.filename.replace(/\.[^.]+$/, "");
-    downloadFile(`${basename}-siem-report.md`, report.report, "text/markdown");
-  }
-
   const progressPercent = processing?.rowsTotal
     ? Math.round((processing.rowsProcessed / processing.rowsTotal) * 100)
     : processing?.status === "uploading"
@@ -468,7 +448,7 @@ export default function App() {
                 ingestion savings.
               </p>
               <div className="metric-row" aria-label="Application targets">
-                <span>CSV / JSON</span>
+                <span>CSV / JSON / XLSX</span>
                 <span>5MB files</span>
                 <span>$2.76 default per GB</span>
               </div>
@@ -487,7 +467,7 @@ export default function App() {
               >
                 <UploadCloud size={34} aria-hidden="true" />
                 <strong>Upload logs</strong>
-                <span>CSV or JSON, max 5MB</span>
+                <span>CSV, JSON, or XLSX, max 5MB</span>
                 <div className="dropzone-actions">
                   <button className="primary-button" type="button" onClick={() => fileInputRef.current?.click()}>
                     <UploadCloud size={17} aria-hidden="true" />
@@ -501,7 +481,7 @@ export default function App() {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".csv,.json,application/json,text/csv"
+                  accept=".csv,.json,.xlsx,application/json,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   onChange={(event) => handleFile(event.target.files?.[0])}
                 />
               </div>
@@ -540,7 +520,7 @@ export default function App() {
                 <p className="eyebrow">Dashboard</p>
                 <h1>{job.filename}</h1>
                 <p>
-                  {formatNumber(job.rows_total)} rows classified in {job.duration_ms}ms
+                  {formatNumber(job.rows_total)} rows classified in {job.duration_ms}ms · {classifierLabel(job)}
                 </p>
               </div>
               <button className="secondary-button" type="button" onClick={() => setView("upload")}>
@@ -633,63 +613,6 @@ export default function App() {
                   </div>
                 </div>
               </article>
-            </section>
-
-            <section className="report-panel">
-              <div className="panel-heading report-heading">
-                <div>
-                  <p className="eyebrow">LLM report</p>
-                  <h2>SIEM optimization summary</h2>
-                </div>
-                <div className="report-actions">
-                  {report?.report && (
-                    <button className="secondary-button" type="button" onClick={handleReportDownload}>
-                      <Download size={17} aria-hidden="true" />
-                      Markdown
-                    </button>
-                  )}
-                  <button className="primary-button" type="button" onClick={handleGenerateReport} disabled={reportLoading}>
-                    {reportLoading ? (
-                      <Loader2 className="button-spinner" size={17} aria-hidden="true" />
-                    ) : (
-                      <Sparkles size={17} aria-hidden="true" />
-                    )}
-                    {reportLoading ? "Generating" : "Generate report"}
-                  </button>
-                </div>
-              </div>
-
-              {reportError && (
-                <div className="error-banner" role="alert">
-                  <AlertCircle size={18} aria-hidden="true" />
-                  {reportError}
-                </div>
-              )}
-
-              {report?.warning && (
-                <div className="report-warning" role="status">
-                  <AlertCircle size={17} aria-hidden="true" />
-                  {report.warning}
-                </div>
-              )}
-
-              {report?.report ? (
-                <>
-                  <div className="report-meta">
-                    <span>
-                      <FileText size={15} aria-hidden="true" />
-                      {report.source === "gemini" ? report.model : "Fallback report"}
-                    </span>
-                    <span>{new Date(report.generated_at).toLocaleString()}</span>
-                  </div>
-                  <article className="report-body">{report.report}</article>
-                </>
-              ) : (
-                <div className="report-empty">
-                  <FileText size={20} aria-hidden="true" />
-                  <span>Generate an executive report from the classified rows and cost estimate.</span>
-                </div>
-              )}
             </section>
 
             <section className="table-panel">

@@ -6,12 +6,15 @@ import json
 import math
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, Iterable, List, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Sequence, Tuple
+from xml.etree import ElementTree
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_ROWS = 50_000
@@ -62,8 +65,8 @@ class LogReducerError(ValueError):
     """Raised for user-correctable ingestion or export errors."""
 
 
-class ReportGenerationError(RuntimeError):
-    """Raised when an LLM report request fails."""
+class GeminiClassificationError(RuntimeError):
+    """Raised when a Gemini classification request fails."""
 
 
 def utc_now() -> datetime:
@@ -78,19 +81,26 @@ def normalize_filename(filename: str) -> str:
     return (filename or "uploaded-logs").strip() or "uploaded-logs"
 
 
-def detect_format(filename: str, content: str) -> str:
+def detect_format(filename: str, content: str | bytes) -> str:
     lowered = normalize_filename(filename).lower()
     if lowered.endswith(".csv"):
         return "csv"
     if lowered.endswith(".json"):
         return "json"
+    if lowered.endswith(".xlsx"):
+        return "xlsx"
+
+    if isinstance(content, bytes):
+        if content.startswith(b"PK"):
+            return "xlsx"
+        raise LogReducerError("Upload a CSV, JSON, or XLSX log file.")
 
     stripped = content.lstrip()
     if stripped.startswith("[") or stripped.startswith("{"):
         return "json"
     if "," in content.splitlines()[0:1][0]:
         return "csv"
-    raise LogReducerError("Upload a CSV or JSON log file.")
+    raise LogReducerError("Upload a CSV, JSON, or XLSX log file.")
 
 
 def ensure_size_limit(size_bytes: int) -> None:
@@ -114,6 +124,12 @@ def normalize_row(row: object, index: int) -> Dict[str, str]:
     return {"message": flatten_value(row), "row_index": str(index)}
 
 
+def coerce_text_content(content: str | bytes) -> str:
+    if isinstance(content, bytes):
+        return content.decode("utf-8", errors="replace")
+    return content
+
+
 def parse_csv(content: str) -> List[Dict[str, str]]:
     stream = io.StringIO(content)
     reader = csv.DictReader(stream)
@@ -130,6 +146,113 @@ def parse_csv(content: str) -> List[Dict[str, str]]:
 
     if not rows:
         raise LogReducerError("No log rows were found in the CSV file.")
+    return rows
+
+
+def local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def column_index(cell_ref: str) -> int:
+    letters = "".join(char for char in cell_ref if char.isalpha()).upper()
+    index = 0
+    for char in letters:
+        index = index * 26 + (ord(char) - ord("A") + 1)
+    return max(index - 1, 0)
+
+
+def child_text(element: ElementTree.Element, child_name: str) -> str:
+    for child in element.iter():
+        if local_name(child.tag) == child_name and child.text:
+            return child.text
+    return ""
+
+
+def read_shared_strings(workbook: zipfile.ZipFile) -> List[str]:
+    try:
+        raw = workbook.read("xl/sharedStrings.xml")
+    except KeyError:
+        return []
+
+    root = ElementTree.fromstring(raw)
+    strings: List[str] = []
+    for item in root:
+        if local_name(item.tag) != "si":
+            continue
+        values = [node.text or "" for node in item.iter() if local_name(node.tag) == "t"]
+        strings.append("".join(values))
+    return strings
+
+
+def cell_value(cell: ElementTree.Element, shared_strings: Sequence[str]) -> str:
+    cell_type = cell.attrib.get("t", "")
+    if cell_type == "inlineStr":
+        return child_text(cell, "t")
+
+    value = child_text(cell, "v")
+    if cell_type == "s":
+        try:
+            return shared_strings[int(value)]
+        except (ValueError, IndexError):
+            return value
+    if cell_type == "b":
+        return "true" if value == "1" else "false"
+    return value
+
+
+def dedupe_headers(headers: Sequence[str]) -> List[str]:
+    seen: Dict[str, int] = {}
+    normalized: List[str] = []
+    for index, header in enumerate(headers):
+        base = (header or f"column_{index + 1}").strip() or f"column_{index + 1}"
+        count = seen.get(base, 0) + 1
+        seen[base] = count
+        normalized.append(base if count == 1 else f"{base}_{count}")
+    return normalized
+
+
+def parse_xlsx(content: bytes) -> List[Dict[str, str]]:
+    try:
+        workbook = zipfile.ZipFile(io.BytesIO(content))
+    except zipfile.BadZipFile as exc:
+        raise LogReducerError("The XLSX file could not be opened.") from exc
+
+    with workbook:
+        shared_strings = read_shared_strings(workbook)
+        try:
+            sheet_xml = workbook.read("xl/worksheets/sheet1.xml")
+        except KeyError as exc:
+            raise LogReducerError("The XLSX file does not contain a first worksheet.") from exc
+
+    root = ElementTree.fromstring(sheet_xml)
+    raw_rows: List[List[str]] = []
+    for row in root.iter():
+        if local_name(row.tag) != "row":
+            continue
+        values: Dict[int, str] = {}
+        for cell in row:
+            if local_name(cell.tag) != "c":
+                continue
+            ref = cell.attrib.get("r", "")
+            values[column_index(ref)] = cell_value(cell, shared_strings)
+        if values:
+            width = max(values) + 1
+            raw_rows.append([values.get(index, "") for index in range(width)])
+
+    if not raw_rows:
+        raise LogReducerError("No log rows were found in the XLSX file.")
+
+    headers = dedupe_headers(raw_rows[0])
+    rows: List[Dict[str, str]] = []
+    for index, raw_row in enumerate(raw_rows[1:]):
+        if index >= MAX_ROWS:
+            raise LogReducerError(f"Files are limited to {MAX_ROWS:,} rows.")
+        row = {headers[column]: flatten_value(value) for column, value in enumerate(raw_row) if column < len(headers)}
+        if any(row.values()):
+            rows.append(row)
+
+    if not rows:
+        raise LogReducerError("No log rows were found after the XLSX header row.")
     return rows
 
 
@@ -159,15 +282,20 @@ def parse_json(content: str) -> List[Dict[str, str]]:
     return rows
 
 
-def parse_log_content(filename: str, content: str, size_bytes: int | None = None) -> List[Dict[str, str]]:
-    if not isinstance(content, str) or not content.strip():
+def parse_log_content(filename: str, content: str | bytes, size_bytes: int | None = None) -> List[Dict[str, str]]:
+    if content is None or not content:
         raise LogReducerError("The uploaded file is empty.")
 
-    encoded_size = len(content.encode("utf-8")) if size_bytes is None else int(size_bytes)
+    encoded_size = len(content if isinstance(content, bytes) else content.encode("utf-8")) if size_bytes is None else int(size_bytes)
     ensure_size_limit(encoded_size)
 
     file_format = detect_format(filename, content)
-    return parse_csv(content) if file_format == "csv" else parse_json(content)
+    if file_format == "xlsx":
+        if not isinstance(content, bytes):
+            raise LogReducerError("XLSX uploads must be sent as binary content.")
+        return parse_xlsx(content)
+    text_content = coerce_text_content(content)
+    return parse_csv(text_content) if file_format == "csv" else parse_json(text_content)
 
 
 def row_search_text(row: Dict[str, str]) -> str:
@@ -252,7 +380,157 @@ def classify_row(row: Dict[str, str], row_index: int) -> Dict[str, object]:
         "confidence_score": confidence_from_score(winning_score, runner_up),
         "signals": unique_signals(signals),
         "original": row,
+        "source": "local-fallback",
     }
+
+
+def gemini_api_key() -> str | None:
+    return os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+
+
+def build_classification_prompt(rows: Sequence[Dict[str, object]]) -> str:
+    return (
+        "You are a security data pipeline engineer classifying logs before SIEM ingestion.\n"
+        "Classify each row into exactly one category: High-Value, Low-Value, or Noise.\n\n"
+        "Definitions:\n"
+        "- High-Value: security-relevant, threat indicators, auth events, access failures, malware, suspicious process activity, severe errors.\n"
+        "- Low-Value: useful operational telemetry but not directly security-critical.\n"
+        "- Noise: heartbeats, health checks, debug/trace logs, routine polling, repetitive success telemetry.\n\n"
+        "Return ONLY valid JSON as an array. Each item must be:\n"
+        "{\"row_index\": number, \"classification\": \"High-Value|Low-Value|Noise\", "
+        "\"explanation\": \"1-2 concise sentences\", \"confidence_score\": number from 0 to 1, "
+        "\"signals\": [\"short signal labels\"]}\n"
+        "Do not include markdown. Do not copy raw logs into the response. Preserve every input row_index exactly once.\n\n"
+        f"Rows to classify:\n{json.dumps(rows, ensure_ascii=False, indent=2)}"
+    )
+
+
+def extract_json_array(text: str) -> List[Dict[str, object]]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    start = cleaned.find("[")
+    end = cleaned.rfind("]")
+    if start == -1 or end == -1 or end <= start:
+        raise GeminiClassificationError("Gemini response did not contain a JSON array.")
+
+    payload = json.loads(cleaned[start : end + 1])
+    if not isinstance(payload, list):
+        raise GeminiClassificationError("Gemini response was not a JSON array.")
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def gemini_generate_text(prompt: str, api_key: str, model: str = GEMINI_MODEL) -> str:
+    url = GEMINI_ENDPOINT.format(model=model)
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.15,
+            "topP": 0.85,
+            "maxOutputTokens": 5000,
+            "responseMimeType": "application/json",
+        },
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    try:
+        try:
+            import certifi  # type: ignore[import-not-found]
+
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:
+            ssl_context = ssl.create_default_context()
+
+        with urllib.request.urlopen(request, timeout=35, context=ssl_context) as response:
+            response_payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise GeminiClassificationError(f"Gemini API request failed with HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        raise GeminiClassificationError(f"Gemini API request failed: {exc}") from exc
+
+    candidates = response_payload.get("candidates")
+    if not isinstance(candidates, list) or not candidates:
+        raise GeminiClassificationError("Gemini returned no candidates.")
+
+    parts = candidates[0].get("content", {}).get("parts", [])
+    text = "\n".join(part.get("text", "") for part in parts if isinstance(part, dict)).strip()
+    if not text:
+        raise GeminiClassificationError("Gemini returned an empty response.")
+    return text
+
+
+def normalize_category(value: object) -> str:
+    normalized = str(value or "").strip().lower().replace("_", "-")
+    if normalized in {"high", "high-value", "high value", "highvalue"}:
+        return CATEGORY_HIGH
+    if normalized in {"low", "low-value", "low value", "lowvalue"}:
+        return CATEGORY_LOW
+    if normalized in {"noise", "noisy"}:
+        return CATEGORY_NOISE
+    raise GeminiClassificationError(f"Unknown Gemini classification: {value}")
+
+
+def normalize_confidence(value: object) -> float:
+    try:
+        confidence = float(value)
+    except (TypeError, ValueError):
+        confidence = 0.68
+    return round(min(0.99, max(0.01, confidence)), 2)
+
+
+def normalize_ai_result(
+    item: Dict[str, object],
+    original_rows: Dict[int, Dict[str, str]],
+) -> Dict[str, object]:
+    row_index = int(item.get("row_index", -1))
+    if row_index not in original_rows:
+        raise GeminiClassificationError(f"Gemini returned an unknown row_index: {row_index}")
+
+    explanation = str(item.get("explanation", "")).strip()
+    signals = item.get("signals", [])
+    if not isinstance(signals, list):
+        signals = [str(signals)]
+
+    return {
+        "row_index": row_index,
+        "classification": normalize_category(item.get("classification")),
+        "explanation": explanation or "Gemini classified this row based on the available log fields.",
+        "confidence_score": normalize_confidence(item.get("confidence_score")),
+        "signals": unique_signals([str(signal) for signal in signals if str(signal).strip()]),
+        "original": original_rows[row_index],
+        "source": "gemini",
+    }
+
+
+def classify_batch_with_gemini(
+    batch: Sequence[Dict[str, str]],
+    start_index: int,
+    api_key: str,
+) -> List[Dict[str, object]]:
+    indexed_rows = [{"row_index": start_index + offset, "log": row} for offset, row in enumerate(batch)]
+    prompt = build_classification_prompt(indexed_rows)
+    response_text = gemini_generate_text(prompt, api_key)
+    response_items = extract_json_array(response_text)
+    original_rows = {start_index + offset: row for offset, row in enumerate(batch)}
+    normalized = [normalize_ai_result(item, original_rows) for item in response_items]
+
+    returned_indexes = {int(item["row_index"]) for item in normalized}
+    missing_indexes = [index for index in original_rows if index not in returned_indexes]
+    for index in missing_indexes:
+        normalized.append(classify_row(original_rows[index], index))
+
+    return sorted(normalized, key=lambda item: int(item["row_index"]))
 
 
 def classify_rows(
@@ -260,10 +538,18 @@ def classify_rows(
     on_progress: Callable[[int], None] | None = None,
 ) -> List[Dict[str, object]]:
     results: List[Dict[str, object]] = []
+    selected_key = gemini_api_key()
     for start in range(0, len(rows), BATCH_SIZE):
         batch = rows[start : start + BATCH_SIZE]
-        for offset, row in enumerate(batch):
-            results.append(classify_row(row, start + offset))
+        if selected_key:
+            try:
+                results.extend(classify_batch_with_gemini(batch, start, selected_key))
+            except GeminiClassificationError:
+                for offset, row in enumerate(batch):
+                    results.append(classify_row(row, start + offset))
+        else:
+            for offset, row in enumerate(batch):
+                results.append(classify_row(row, start + offset))
         if on_progress:
             on_progress(len(results))
     return results
@@ -319,6 +605,8 @@ def build_job_from_rows(
     created_at = iso_now()
     results = classify_rows(rows, on_progress=on_progress)
     summary = summarize_results(results)
+    sources = {str(result.get("source", "local-fallback")) for result in results}
+    classifier_source = "gemini" if sources == {"gemini"} else "mixed" if "gemini" in sources else "local-fallback"
     default_volume = max(0.01, round((size_bytes or 0) / (1024 * 1024 * 1024), 4))
     estimate = estimate_savings(default_volume, DEFAULT_COST_PER_GB, float(summary["reducible_percentage"]))
     duration_ms = int((time.perf_counter() - started_at) * 1000)
@@ -333,6 +621,8 @@ def build_job_from_rows(
         "rows_total": len(rows),
         "rows_processed": len(rows),
         "duration_ms": duration_ms,
+        "classifier_source": classifier_source,
+        "classifier_model": GEMINI_MODEL if "gemini" in sources else None,
         "summary": summary,
         "cost_estimate": {
             "monthly_volume_gb": default_volume,
@@ -343,8 +633,8 @@ def build_job_from_rows(
     }
 
 
-def analyze_log_file(filename: str, content: str, size_bytes: int | None = None) -> Dict[str, object]:
-    encoded_size = len(content.encode("utf-8")) if size_bytes is None else int(size_bytes)
+def analyze_log_file(filename: str, content: str | bytes, size_bytes: int | None = None) -> Dict[str, object]:
+    encoded_size = len(content if isinstance(content, bytes) else content.encode("utf-8")) if size_bytes is None else int(size_bytes)
     rows = parse_log_content(filename, content, encoded_size)
     return build_job_from_rows(filename, rows, size_bytes=encoded_size)
 
@@ -405,186 +695,3 @@ def render_export(results: Sequence[Dict[str, object]], file_format: str) -> Tup
     if normalized == "csv":
         return render_csv_export(results), "text/csv"
     raise LogReducerError("Export format must be csv or json.")
-
-
-def top_signals(results: Sequence[Dict[str, object]], limit: int = 5) -> List[Dict[str, object]]:
-    counts: Dict[str, int] = {}
-    for result in results:
-        for signal in result.get("signals", []) if isinstance(result.get("signals"), list) else []:
-            key = str(signal)
-            counts[key] = counts.get(key, 0) + 1
-    return [
-        {"signal": signal, "count": count}
-        for signal, count in sorted(counts.items(), key=lambda item: item[1], reverse=True)[:limit]
-    ]
-
-
-def category_examples(results: Sequence[Dict[str, object]], category: str, limit: int = 3) -> List[Dict[str, object]]:
-    examples: List[Dict[str, object]] = []
-    for result in results:
-        if result.get("classification") != category:
-            continue
-        examples.append(
-            {
-                "row_index": result.get("row_index"),
-                "confidence_score": result.get("confidence_score"),
-                "signals": result.get("signals", []),
-                "explanation": result.get("explanation"),
-            }
-        )
-        if len(examples) == limit:
-            break
-    return examples
-
-
-def compact_report_context(
-    job: Dict[str, Any],
-    monthly_volume_gb: float,
-    cost_per_gb: float,
-) -> Dict[str, object]:
-    summary = job.get("summary") if isinstance(job.get("summary"), dict) else summarize_results(job.get("results", []))
-    results = job.get("results", []) if isinstance(job.get("results"), list) else []
-    reducible_percentage = float(summary.get("reducible_percentage", 0)) if isinstance(summary, dict) else 0
-    estimate = estimate_savings(monthly_volume_gb, cost_per_gb, reducible_percentage)
-
-    return {
-        "filename": job.get("filename", "uploaded-logs"),
-        "rows_total": job.get("rows_total", len(results)),
-        "summary": summary,
-        "cost_inputs": {
-            "monthly_volume_gb": monthly_volume_gb,
-            "cost_per_gb": cost_per_gb,
-        },
-        "cost_estimate": estimate,
-        "top_signals": top_signals(results),
-        "examples": {
-            CATEGORY_HIGH: category_examples(results, CATEGORY_HIGH),
-            CATEGORY_LOW: category_examples(results, CATEGORY_LOW),
-            CATEGORY_NOISE: category_examples(results, CATEGORY_NOISE),
-        },
-    }
-
-
-def build_report_prompt(context: Dict[str, object]) -> str:
-    return (
-        "You are a senior security data pipeline engineer. Write a concise SIEM cost optimization report "
-        "for a security engineering audience. Use only the provided classification summary and sanitized "
-        "signals; do not invent vendors, incidents, or compliance claims.\n\n"
-        "Return Markdown with these exact sections:\n"
-        "## Executive Summary\n"
-        "## Key Findings\n"
-        "## SIEM Cost Impact\n"
-        "## Recommended Routing Policy\n"
-        "## Follow-Up Actions\n\n"
-        "Keep it under 450 words, make recommendations concrete, and call out any uncertainty from sample size.\n\n"
-        f"Analysis context JSON:\n{json.dumps(context, ensure_ascii=False, indent=2)}"
-    )
-
-
-def extract_gemini_text(response_payload: Dict[str, Any]) -> str:
-    candidates = response_payload.get("candidates")
-    if not isinstance(candidates, list) or not candidates:
-        raise ReportGenerationError("Gemini returned no report candidates.")
-
-    parts = candidates[0].get("content", {}).get("parts", [])
-    text = "\n".join(part.get("text", "") for part in parts if isinstance(part, dict)).strip()
-    if not text:
-        raise ReportGenerationError("Gemini returned an empty report.")
-    return text
-
-
-def generate_gemini_report(prompt: str, api_key: str, model: str = GEMINI_MODEL) -> str:
-    url = GEMINI_ENDPOINT.format(model=model)
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.25,
-            "topP": 0.9,
-            "maxOutputTokens": 1400,
-        },
-    }
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(request, timeout=25) as response:
-            response_payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise ReportGenerationError(f"Gemini API request failed with HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-        raise ReportGenerationError(f"Gemini API request failed: {exc}") from exc
-
-    return extract_gemini_text(response_payload)
-
-
-def fallback_report(context: Dict[str, object]) -> str:
-    summary = context.get("summary") if isinstance(context.get("summary"), dict) else {}
-    counts = summary.get("counts", {}) if isinstance(summary.get("counts"), dict) else {}
-    estimate = context.get("cost_estimate") if isinstance(context.get("cost_estimate"), dict) else {}
-    top = context.get("top_signals") if isinstance(context.get("top_signals"), list) else []
-    top_signal_text = ", ".join(str(item.get("signal")) for item in top[:3] if isinstance(item, dict)) or "mixed signals"
-
-    return (
-        "## Executive Summary\n"
-        f"The uploaded sample contains {context.get('rows_total', 0)} classified rows. "
-        f"{summary.get('reducible_percentage', 0)}% were identified as Low-Value or Noise, making them candidates "
-        "for lower-cost routing after validation.\n\n"
-        "## Key Findings\n"
-        f"- High-Value rows: {counts.get(CATEGORY_HIGH, 0)}\n"
-        f"- Low-Value rows: {counts.get(CATEGORY_LOW, 0)}\n"
-        f"- Noise rows: {counts.get(CATEGORY_NOISE, 0)}\n"
-        f"- Common signals: {top_signal_text}\n\n"
-        "## SIEM Cost Impact\n"
-        f"At the configured volume and ingestion price, estimated annual savings are "
-        f"${estimate.get('annual_savings', 0):,.2f}. Treat this as directional until tested against production volume.\n\n"
-        "## Recommended Routing Policy\n"
-        "Route High-Value rows to the SIEM, send Low-Value rows to searchable warm storage, and suppress or archive Noise rows.\n\n"
-        "## Follow-Up Actions\n"
-        "Validate the labels with a security engineer, expand the sample window, and convert repeated Noise signatures into explicit routing rules."
-    )
-
-
-def generate_report_for_job(
-    job: Dict[str, Any],
-    monthly_volume_gb: float,
-    cost_per_gb: float,
-    api_key: str | None = None,
-) -> Dict[str, object]:
-    context = compact_report_context(job, monthly_volume_gb, cost_per_gb)
-    prompt = build_report_prompt(context)
-    selected_key = api_key or os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-
-    if not selected_key:
-        return {
-            "report": fallback_report(context),
-            "source": "local-fallback",
-            "model": None,
-            "generated_at": iso_now(),
-            "warning": "GEMINI_API_KEY is not configured, so a deterministic fallback report was generated.",
-        }
-
-    try:
-        report = generate_gemini_report(prompt, selected_key)
-    except ReportGenerationError as exc:
-        return {
-            "report": fallback_report(context),
-            "source": "local-fallback",
-            "model": None,
-            "generated_at": iso_now(),
-            "warning": str(exc),
-        }
-
-    return {
-        "report": report,
-        "source": "gemini",
-        "model": GEMINI_MODEL,
-        "generated_at": iso_now(),
-    }

@@ -10,13 +10,18 @@ function toApiError(error, fallback) {
   return new Error(message);
 }
 
-export async function uploadLogFile({ filename, content, sizeBytes }) {
+export async function uploadLogFile({ filename, content, contentBase64, sizeBytes }) {
   try {
-    const response = await api.post("/v1/upload", {
+    const payload = {
       filename,
-      content,
       size_bytes: sizeBytes,
-    });
+    };
+    if (contentBase64) {
+      payload.content_base64 = contentBase64;
+    } else {
+      payload.content = content;
+    }
+    const response = await api.post("/v1/upload", payload);
     return response.data;
   } catch (error) {
     throw toApiError(error, "Upload failed.");
@@ -48,18 +53,4 @@ export async function estimateJob(jobId, payload) {
   } catch (error) {
     throw toApiError(error, "Cost estimation failed.");
   }
-}
-
-export async function generateReport(payload) {
-  try {
-    const response = await api.post("/v1/report", payload);
-    return response.data;
-  } catch (error) {
-    throw toApiError(error, "Report generation failed.");
-  }
-}
-
-export function buildExportUrl(jobId, { format = "csv", filter = "all" } = {}) {
-  const params = new URLSearchParams({ format, filter });
-  return `${api.defaults.baseURL}/v1/jobs/${jobId}/export?${params.toString()}`;
 }

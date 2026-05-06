@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+
 from api._http import JsonHandler
 from backend.log_noise_reducer import LogReducerError, analyze_log_file
 
@@ -8,8 +10,12 @@ class handler(JsonHandler):
     def do_POST(self) -> None:
         payload = self.read_json()
         filename = str(payload.get("filename") or "uploaded-logs.csv")
-        content = str(payload.get("content") or "")
-        size_bytes = int(payload.get("size_bytes") or len(content.encode("utf-8")))
+        if payload.get("content_base64"):
+            content = base64.b64decode(str(payload["content_base64"]))
+            size_bytes = int(payload.get("size_bytes") or len(content))
+        else:
+            content = str(payload.get("content") or "")
+            size_bytes = int(payload.get("size_bytes") or len(content.encode("utf-8")))
 
         try:
             job = analyze_log_file(filename, content, size_bytes)

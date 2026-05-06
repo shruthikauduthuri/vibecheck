@@ -1,6 +1,6 @@
 # Smart Log Noise Reducer
 
-Smart Log Noise Reducer is a full-stack React + Python application for triaging uploaded security telemetry. It accepts CSV or JSON logs, classifies each row as `High-Value`, `Low-Value`, or `Noise`, explains the decision, estimates SIEM savings, and exports filtered results.
+Smart Log Noise Reducer is a full-stack React + Python application for triaging uploaded security telemetry. It accepts CSV, JSON, or XLSX logs, classifies each row as `High-Value`, `Low-Value`, or `Noise`, explains the decision, estimates SIEM savings, and exports filtered results.
 
 The app is configured for Vercel deployment. Local development uses a Flask API with an async in-memory job runner, while Vercel Functions use the same shared classification service for upload analysis.
 
@@ -9,8 +9,7 @@ The app is configured for Vercel deployment. Local development uses a Flask API 
 - Frontend: Vite, React, Axios, Lucide icons
 - Backend: Python, Flask for local API, Vercel Python Functions for hosted API
 - Deployment: Vercel (`vercel.json`)
-- Classifier: deterministic local heuristic service
-- LLM reports: server-side Gemini REST integration using `GEMINI_API_KEY`, with a local fallback report when no key is configured
+- Classifier: server-side Gemini REST integration using `GEMINI_API_KEY`, with a deterministic local fallback when no key is configured
 
 ## Run Locally
 
@@ -39,8 +38,6 @@ The frontend runs at `http://localhost:5173` and proxies `/api` requests to `htt
 - `GET /api/v1/jobs/{job_id}/status`
 - `GET /api/v1/jobs/{job_id}/export?format=csv|json&filter=all|high|clean`
 - `POST /api/v1/jobs/{job_id}/estimate`
-- `POST /api/v1/report`
-- `POST /api/v1/jobs/{job_id}/report`
 
 The upload endpoint accepts JSON:
 
@@ -60,7 +57,7 @@ The repository includes Vercel configuration for the Vite app and Python Functio
 npx vercel --prod
 ```
 
-For Gemini-backed reports, add `GEMINI_API_KEY` to the Vercel project environment variables before deploying. Optionally set `GEMINI_MODEL`; the default is `gemini-2.5-flash`.
+For Gemini-backed row classification, add `GEMINI_API_KEY` to the Vercel project environment variables before deploying. Optionally set `GEMINI_MODEL`; the default is `gemini-2.5-flash`.
 
 Keep the detected project settings:
 
@@ -70,7 +67,7 @@ Keep the detected project settings:
 
 ## Notes
 
-- Files are limited to 5MB and 50,000 rows.
+- Files are limited to 5MB and 50,000 rows. CSV, JSON, and XLSX uploads are supported.
 - Local jobs are stored in memory with a one-hour TTL expectation.
 - The hosted Vercel upload function returns completed results in a single response to avoid relying on serverless process persistence.
-- The Gemini report endpoint only sends aggregate counts, signals, explanations, and confidence scores to the LLM, not full raw log rows.
+- Gemini receives each uploaded row for classification. The app preserves the original uploaded row separately and does not let the model invent the original log fields.
